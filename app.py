@@ -1,53 +1,35 @@
 import io
 import os
 import re
-from pathlib import Path
-
-import openpyxl
 import pandas as pd
-import streamlit as st
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
+import streamlit as st
 
-st.set_page_config(
-    page_title="SAP Trial Balance Refiner",
-    page_icon="📊",
-    layout="wide",
-)
-
-HEADERS = [
-    "SAP GL",
-    "DESCRIPTION",
-    "Currnt Year Openg B",
-    "Debit.Bal",
-    "Pro.Debit Bal",
-    "Credit.Bal",
-    "Pro.Credit Bal",
-    "Net Balance",
-]
+st.set_page_config(page_title="BSNL SAP Trial Balance Refiner", layout="wide")
 
 
-def parse_num(value: str) -> float:
-    cleaned = value.strip().replace(",", "")
-    return 0.0 if cleaned == "" else float(cleaned)
+def parse_num(s: str) -> float:
+    s = s.strip().replace(",", "")
+    return 0.0 if s == "" else float(s)
 
 
-def decode_uploaded_bytes(raw_bytes: bytes) -> str:
-    """Decode SAP UTF-16 tab-delimited exports with safe fallbacks."""
-    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw_bytes.decode("utf-16")
-    for encoding in ("utf-16", "utf-8-sig", "utf-8", "latin-1"):
+def parse_sap_tb(raw_bytes: bytes):
+    """Parse UTF-16 (or fallback UTF-8/latin-1) tab-delimited SAP Trial Balance .xls export."""
+    text = None
+    for enc in ("utf-16", "utf-16-le", "utf-8-sig", "latin-1"):
         try:
-            text = raw_bytes.decode(encoding)
-            if "\x00" not in text:
-                return text
+            text = raw_bytes.decode(enc)
+            if "Account Number" in text or "TRIAL BALANCE" in text:
+                break
         except UnicodeDecodeError:
             continue
-    return raw_bytes.decode("latin-1", errors="replace")
+    if text is None:
+        raise ValueError("Unable to decode the uploaded file. Please upload a valid SAP TB export.")
 
-
-def extract_metadata(lines: list[str], total_rows: int) -> list[tuple[str, str | int]]:
-    """Dynamically extract SAP report header & footer metadata."""
+    lines = [l.rstrip("\r\n") for l in text.splitlines()]
+    rows = []
     meta = {
         "Company": "",
         "Report": "",
@@ -59,282 +41,310 @@ def extract_metadata(lines: list[str], total_rows: int) -> list[tuple[str, str |
         "Export Timestamp": "",
     }
 
-    for line in lines[:20]:
-        s = line.strip()
-        if not s:
-            continue
-        if "BHARAT SANCHAR" in s or ("LIMITED" in s and not meta["Company"]):
-            meta["Company"] = s
-        elif "TRIAL BALANCE" in s and not meta["Report"]:
-            meta["Report"] = s
-        elif s.startswith("COMPANY CODE:"):
-            meta["Company Code"] = re.sub(r"\s+", " ", s.split(":", 1)[1]).strip()
-        elif s.startswith("BUSINESS AREA:"):
-            val = s.split(":", 1)[1].replace("Business Area", "").strip()
-            meta["Business Area"] = re.sub(r"\s+", " ", val)
-        elif s.startswith("PROFIT CENTRE:"):
-            val = s.split(":", 1)[1].replace("Profit Center", "").strip()
-            meta["Profit Centre"] = re.sub(r"\s+", " ", val)
-        elif "PERIOD:" in s and "FISCAL YEAR:" in s:
-            p_match = re.search(r"PERIOD:\s*([^\s]+)", s)
-            f_match = re.search(r"FISCAL YEAR:\s*([^\s]+)", s)
-            if p_match:
-                meta["Period"] = p_match.group(1).strip()
-            if f_match:
-                meta["Fiscal Year"] = f_match.group(1).strip()
-
-    for line in reversed(lines[-10:]):
-        s = line.strip()
-        ts_match = re.search(r"\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}:\d{2}", s)
-        if ts_match:
-            meta["Export Timestamp"] = re.sub(r"\s+", " ", ts_match.group(0))
-            break
-
-    rows = [(k, v if v else "N/A") for k, v in meta.items()]
-    rows.append(("Total GL Accounts", total_rows))
-    return rows
-
-
-def parse_sap_tb(raw_bytes: bytes) -> tuple[pd.DataFrame, list[tuple[str, str | int]]]:
-    text = decode_uploaded_bytes(raw_bytes)
-    lines = [l.rstrip("\r\n") for l in text.splitlines()]
-
-    parsed_rows = []
     for line in lines:
-        if not line.strip():
+        stripped = line.strip()
+        if not stripped:
             continue
+
+        # Capture header/footer metadata
+        if "BHARAT SANCHAR NIGAM LIMITED" in stripped:
+            meta["Company"] = stripped
+        elif stripped == "TRIAL BALANCE":
+            meta["Report"] = stripped
+        elif stripped.startswith("COMPANY CODE:"):
+            meta["Company Code"] = stripped.replace("COMPANY CODE:", "").strip()
+        elif stripped.startswith("BUSINESS AREA:"):
+            meta["Business Area"] = re.sub(r"\s+Business Area$", "", stripped.replace("BUSINESS AREA:", "").strip())
+        elif stripped.startswith("PROFIT CENTRE:"):
+            meta["Profit Centre"] = re.sub(r"\s+Profit Center$", "", stripped.replace("PROFIT CENTRE:", "").strip())
+        elif "PERIOD:" in stripped and "FISCAL YEAR:" in stripped:
+            m_p = re.search(r"PERIOD:\s*(\S+)", stripped)
+            m_y = re.search(r"FISCAL YEAR:\s*(\S+)", stripped)
+            if m_p:
+                meta["Period"] = m_p.group(1)
+            if m_y:
+                meta["Fiscal Year"] = m_y.group(1)
+        elif re.match(r"^\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}:\d{2}$", stripped):
+            meta["Export Timestamp"] = stripped
+
+        # Parse 7-part data rows
         parts = [p.strip() for p in line.split("\t") if p.strip() != ""]
         if len(parts) == 7:
-            match = re.match(r"^(\d+)\s+(.*)$", parts[0])
-            if match:
-                sap_gl = match.group(1)
-                description = match.group(2).strip()
-                values = [parse_num(p) for p in parts[1:]]
-                parsed_rows.append([sap_gl, description] + values)
+            m = re.match(r"^(\d+)\s+(.*)$", parts[0])
+            if m:
+                sap_gl = int(m.group(1))  # Integer -> General format in Excel
+                desc = m.group(2).strip()
+                vals = [parse_num(p) for p in parts[1:]]
+                rows.append([sap_gl, desc] + vals)
 
-    df = pd.DataFrame(parsed_rows, columns=HEADERS)
-    metadata = extract_metadata(lines, len(df))
-    return df, metadata
+    columns = [
+        "SAP GL",
+        "DESCRIPTION",
+        "Currnt Year Openg B",
+        "Debit.Bal",
+        "Pro.Debit Bal",
+        "Credit.Bal",
+        "Pro.Credit Bal",
+        "Net Balance",
+    ]
+    df = pd.DataFrame(rows, columns=columns)
+    meta["Total GL Accounts"] = len(df)
+    return df, meta
 
 
-def build_output_filename(original_name: str) -> str:
-    stem = Path(original_name).stem.strip()
-    clean_stem = re.sub(r"\s+", "_", stem)
-    return f"{clean_stem}_Refined.xlsx"
+def apply_tb_analytics(df: pd.DataFrame) -> pd.DataFrame:
+    """Add S, Category, and Bank Type columns."""
+    out = df.copy()
+    gl_series = out["SAP GL"].astype("int64")
+    gl_str = gl_series.astype(str)
+
+    # a) First digit from left
+    out["S"] = gl_str.str[0].astype(int)
+
+    # b) & c) Category mapping with 10-digit > 2510000000 override to Bank
+    s_map = {
+        1: "Liability",
+        2: "Asset",
+        4: "Income",
+        5: "Expense",
+        6: "CR-BBNL",
+        9: "Remitt",
+    }
+    out["Category"] = out["S"].map(s_map).fillna("Other")
+    is_bank_10d = (gl_str.str.len() == 10) & (gl_series > 2510000000)
+    out.loc[is_bank_10d, "Category"] = "Bank"
+
+    # d) Collection / Operation / Clearing classification
+    out["Bank Type"] = ""
+    is_op = gl_series.between(2521600890, 2521600894)
+    is_clg = gl_series.isin([2510000097, 2510000099])
+    is_coll = is_bank_10d & (~is_op) & (~is_clg)
+
+    out.loc[is_op, "Bank Type"] = "OP"
+    out.loc[is_clg, "Bank Type"] = "CLG"
+    out.loc[is_coll, "Bank Type"] = "COLL"
+    return out
 
 
-def generate_excel_bytes(
-    df: pd.DataFrame, metadata: list[tuple[str, str | int]]
-) -> bytes:
+def apply_deeper_analytics(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure base analytics exist, then add Rev and Rev Status columns."""
+    out = df.copy()
+    if "Bank Type" not in out.columns:
+        out = apply_tb_analytics(out)
+
+    # a) For each COLL row: SAP GL - last digit of SAP GL
+    out["Rev"] = pd.NA
+    coll_mask = out["Bank Type"] == "COLL"
+    coll_gls = out.loc[coll_mask, "SAP GL"].astype("int64")
+    out.loc[coll_mask, "Rev"] = (coll_gls - (coll_gls % 10)).astype("Int64")
+
+    # b) Duplicate check on Rev column: Duplicate -> OK, Single -> CHECK
+    out["Rev Status"] = ""
+    rev_non_null = out.loc[coll_mask, "Rev"]
+    counts = rev_non_null.value_counts()
+    dup_flags = rev_non_null.map(lambda x: "OK" if counts.get(x, 0) > 1 else "CHECK")
+    out.loc[coll_mask, "Rev Status"] = dup_flags
+    return out
+
+
+def build_excel_bytes(df: pd.DataFrame, meta: dict) -> bytes:
+    """Generate polished XLSX with SAP GL as General format and live SUM totals."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Trial Balance"
 
-    # Styling palette
-    header_fill = PatternFill("solid", fgColor="1F3864")
-    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    zebra_fill = PatternFill("solid", fgColor="F4F6F9")
-    white_fill = PatternFill("solid", fgColor="FFFFFF")
-    total_fill = PatternFill("solid", fgColor="D9E1F2")
-    data_font = Font(name="Calibri", size=10, color="1A1A1A")
-    total_font = Font(name="Calibri", size=10, bold=True, color="1F3864")
+    HEADER_FILL = PatternFill("solid", fgColor="1F3864")
+    HEADER_FONT = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    ZEBRA_FILL = PatternFill("solid", fgColor="F4F6F9")
+    WHITE_FILL = PatternFill("solid", fgColor="FFFFFF")
+    TOTAL_FILL = PatternFill("solid", fgColor="D9E1F2")
+    DATA_FONT = Font(name="Calibri", size=10, color="1A1A1A")
+    TOTAL_FONT = Font(name="Calibri", size=10, bold=True, color="1F3864")
+    CHECK_FILL = PatternFill("solid", fgColor="FCE4D6")
+    OK_FILL = PatternFill("solid", fgColor="E2EFDA")
 
-    thin_side = Side(style="thin", color="D0D7DE")
+    thin = Side(style="thin", color="D0D7DE")
     med_navy = Side(style="medium", color="1F3864")
-    data_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
-    header_border = Border(left=thin_side, right=thin_side, top=med_navy, bottom=med_navy)
-    total_border = Border(
-        left=thin_side,
-        right=thin_side,
-        top=med_navy,
-        bottom=Side(style="double", color="1F3864"),
-    )
+    DATA_BORDER = Border(left=thin, right=thin, top=thin, bottom=thin)
+    HEADER_BORDER = Border(left=thin, right=thin, top=med_navy, bottom=med_navy)
+    TOTAL_BORDER = Border(left=thin, right=thin, top=med_navy, bottom=Side(style="double", color="1F3864"))
+
+    headers = list(df.columns)
+    num_cols = {
+        "Currnt Year Openg B",
+        "Debit.Bal",
+        "Pro.Debit Bal",
+        "Credit.Bal",
+        "Pro.Credit Bal",
+        "Net Balance",
+    }
+    center_cols = {"SAP GL", "S", "Category", "Bank Type", "Rev", "Rev Status"}
     num_fmt = '#,##0.00;-#,##0.00;"0.00"'
 
     # Header row
-    ws.append(HEADERS)
+    ws.append(headers)
     ws.row_dimensions[1].height = 28
-    for c_idx in range(1, len(HEADERS) + 1):
+    for c_idx, h in enumerate(headers, start=1):
         cell = ws.cell(row=1, column=c_idx)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.border = header_border
-        if c_idx == 1:
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        elif c_idx == 2:
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+        cell.border = HEADER_BORDER
+        if h == "DESCRIPTION":
             cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        elif h in center_cols:
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         else:
             cell.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
 
     # Data rows
-    for r_idx, row_data in enumerate(df.itertuples(index=False, name=None), start=2):
-        ws.append(list(row_data))
+    for r_idx, row in enumerate(df.itertuples(index=False, name=None), start=2):
+        clean_row = [None if pd.isna(v) else (int(v) if headers[i] in {"SAP GL", "S", "Rev"} else v) for i, v in enumerate(row)]
+        ws.append(clean_row)
         ws.row_dimensions[r_idx].height = 18
-        row_fill = zebra_fill if r_idx % 2 == 1 else white_fill
-        for c_idx in range(1, len(HEADERS) + 1):
+        base_fill = ZEBRA_FILL if r_idx % 2 == 1 else WHITE_FILL
+        for c_idx, h in enumerate(headers, start=1):
             cell = ws.cell(row=r_idx, column=c_idx)
-            cell.fill = row_fill
-            cell.font = data_font
-            cell.border = data_border
-            if c_idx == 1:
-                cell.number_format = "@"
+            cell.fill = base_fill
+            cell.font = DATA_FONT
+            cell.border = DATA_BORDER
+            if h == "SAP GL":
+                cell.number_format = "General"
                 cell.alignment = Alignment(horizontal="center", vertical="center")
-            elif c_idx == 2:
+            elif h in {"S", "Rev"}:
+                cell.number_format = "General"
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif h == "DESCRIPTION":
                 cell.alignment = Alignment(horizontal="left", vertical="center")
-            else:
+            elif h in num_cols:
                 cell.number_format = num_fmt
                 cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                if h == "Rev Status":
+                    if cell.value == "CHECK":
+                        cell.fill = CHECK_FILL
+                    elif cell.value == "OK":
+                        cell.fill = OK_FILL
 
-    # Total row with live SUM formulas
+    # Total row
     total_row_idx = len(df) + 2
     ws.row_dimensions[total_row_idx].height = 22
-    c_tot_lbl = ws.cell(row=total_row_idx, column=1, value="TOTAL")
-    c_tot_lbl.alignment = Alignment(horizontal="center", vertical="center")
-    c_tot_cnt = ws.cell(row=total_row_idx, column=2, value=f"{len(df)} GL Accounts")
-    c_tot_cnt.alignment = Alignment(horizontal="left", vertical="center")
-
-    for c_idx in range(1, len(HEADERS) + 1):
+    ws.cell(row=total_row_idx, column=1, value="TOTAL").alignment = Alignment(horizontal="center", vertical="center")
+    ws.cell(row=total_row_idx, column=2, value=f"{len(df)} GL Accounts").alignment = Alignment(horizontal="left", vertical="center")
+    for c_idx, h in enumerate(headers, start=1):
         cell = ws.cell(row=total_row_idx, column=c_idx)
-        cell.fill = total_fill
-        cell.font = total_font
-        cell.border = total_border
-        if c_idx >= 3:
+        cell.fill = TOTAL_FILL
+        cell.font = TOTAL_FONT
+        cell.border = TOTAL_BORDER
+        if h in num_cols:
             col_letter = get_column_letter(c_idx)
             cell.value = f"=SUM({col_letter}2:{col_letter}{total_row_idx - 1})"
             cell.number_format = num_fmt
             cell.alignment = Alignment(horizontal="right", vertical="center")
 
-    # Auto-fit column widths to avoid overlap / ###
-    for c_idx in range(1, len(HEADERS) + 1):
+    # Auto-fit column widths generously
+    for c_idx, h in enumerate(headers, start=1):
         col_letter = get_column_letter(c_idx)
-        max_len = len(HEADERS[c_idx - 1])
-        col_series = df.iloc[:, c_idx - 1]
-        for val in col_series:
-            s = f"{val:,.2f}" if isinstance(val, (int, float)) else str(val)
+        max_len = len(str(h))
+        for val in df[h].dropna():
+            s = f"{val:,.2f}" if isinstance(val, float) and h in num_cols else str(val)
             if len(s) > max_len:
                 max_len = len(s)
-        if c_idx == 1:
-            ws.column_dimensions[col_letter].width = max(max_len + 4, 14)
-        elif c_idx == 2:
+        if h == "DESCRIPTION":
             ws.column_dimensions[col_letter].width = max(max_len + 4, 48)
-        else:
+        elif h in num_cols:
             ws.column_dimensions[col_letter].width = max(max_len + 5, 22)
+        else:
+            ws.column_dimensions[col_letter].width = max(max_len + 4, 13)
 
     ws.freeze_panes = "A2"
-    ws.auto_filter.ref = f"A1:{get_column_letter(len(HEADERS))}{total_row_idx - 1}"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{total_row_idx - 1}"
     ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
     ws.sheet_properties.pageSetUpPr.fitToPage = True
 
-    # Secondary Report Info sheet
+    # Report Info metadata sheet
     ws_info = wb.create_sheet(title="Report Info")
-    info_table = [("Field", "Value")] + metadata
-    for r_i, (k, v) in enumerate(info_table, start=1):
+    info_items = [("Field", "Value")] + list(meta.items())
+    for r_i, (k, v) in enumerate(info_items, start=1):
         c1 = ws_info.cell(row=r_i, column=1, value=k)
         c2 = ws_info.cell(row=r_i, column=2, value=v)
         if r_i == 1:
-            c1.fill = header_fill
-            c2.fill = header_fill
-            c1.font = header_font
-            c2.font = header_font
-            c1.border = header_border
-            c2.border = header_border
+            c1.fill = HEADER_FILL; c2.fill = HEADER_FILL
+            c1.font = HEADER_FONT; c2.font = HEADER_FONT
+            c1.border = HEADER_BORDER; c2.border = HEADER_BORDER
         else:
-            r_fill = zebra_fill if r_i % 2 == 1 else white_fill
-            c1.fill = r_fill
-            c2.fill = r_fill
+            f_fill = ZEBRA_FILL if r_i % 2 == 1 else WHITE_FILL
+            c1.fill = f_fill; c2.fill = f_fill
             c1.font = Font(name="Calibri", size=10, bold=True, color="1F3864")
-            c2.font = data_font
-            c1.border = data_border
-            c2.border = data_border
+            c2.font = DATA_FONT
+            c1.border = DATA_BORDER; c2.border = DATA_BORDER
         ws_info.row_dimensions[r_i].height = 20
+    ws_info.column_dimensions["A"].width = 22
+    ws_info.column_dimensions["B"].width = 38
 
-    ws_info.column_dimensions["A"].width = 24
-    ws_info.column_dimensions["B"].width = 40
-
-    output = io.BytesIO()
-    wb.save(output)
-    output.seek(0)
-    return output.getvalue()
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
 
 
-# --- Streamlit UI ---
-st.title("SAP Trial Balance Refiner")
-st.caption(
-    "Upload a raw SAP UTF-16 `.xls` Trial Balance export to clean, split `SAP GL` & `DESCRIPTION`, "
-    "reconcile totals, preview on screen, and download as a formatted `.xlsx` workbook."
-)
+def output_filename_from_upload(uploaded_name: str) -> str:
+    stem, _ = os.path.splitext(uploaded_name)
+    clean_stem = re.sub(r"\s+", "_", stem.strip())
+    return f"{clean_stem}_Refined.xlsx"
 
-uploaded_file = st.file_uploader(
-    "Upload SAP Trial Balance file (.xls / .txt)",
-    type=["xls", "txt"],
-)
 
-if uploaded_file is not None:
-    raw_bytes = uploaded_file.getvalue()
-    df, metadata = parse_sap_tb(raw_bytes)
+# ---------------- UI ----------------
+st.title("SAP Trial Balance Refiner & Analytics")
+st.caption("Upload the raw SAP `.xls` Trial Balance export to clean, split GL & Description, run analytics, and download as `.xlsx`.")
 
-    if df.empty:
-        st.error(
-            "No valid Trial Balance rows were detected. Ensure the file is a tab-delimited SAP Trial Balance export."
-        )
-        st.stop()
+uploaded = st.file_uploader("Upload SAP Trial Balance (.xls)", type=["xls", "txt"])
 
-    output_name = build_output_filename(uploaded_file.name)
-    xlsx_bytes = generate_excel_bytes(df, metadata)
+if uploaded is not None:
+    file_sig = (uploaded.name, uploaded.size)
+    if st.session_state.get("file_sig") != file_sig:
+        df_base, meta = parse_sap_tb(uploaded.getvalue())
+        st.session_state["file_sig"] = file_sig
+        st.session_state["df_current"] = df_base
+        st.session_state["meta"] = meta
+        st.session_state["analytics_stage"] = "Refined"
 
-    # Top action & reconciliation bar
-    col_dl, col_meta = st.columns([1, 2])
-    with col_dl:
+    col_btn1, col_btn2, col_btn3 = st.columns([1.2, 1.2, 2])
+    with col_btn1:
+        if st.button("Run Trial Balance Analytics", use_container_width=True):
+            st.session_state["df_current"] = apply_tb_analytics(st.session_state["df_current"])
+            st.session_state["analytics_stage"] = "Trial Balance Analytics"
+
+    with col_btn2:
+        if st.button("Run Deeper Analytics", use_container_width=True):
+            st.session_state["df_current"] = apply_deeper_analytics(st.session_state["df_current"])
+            st.session_state["analytics_stage"] = "Deeper Analytics"
+
+    df_view = st.session_state["df_current"]
+    meta = st.session_state["meta"]
+    out_name = output_filename_from_upload(uploaded.name)
+    xlsx_bytes = build_excel_bytes(df_view, meta)
+
+    with col_btn3:
         st.download_button(
-            label=f"⬇️ Download {output_name}",
+            label=f"Download {out_name}",
             data=xlsx_bytes,
-            file_name=output_name,
+            file_name=out_name,
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="primary",
             use_container_width=True,
         )
 
-    net_total = df["Net Balance"].sum()
-    open_total = df["Currnt Year Openg B"].sum()
-    with col_meta:
-        if abs(net_total) < 0.01 and abs(open_total) < 0.01:
-            st.success(f"Reconciled: {len(df):,} GL accounts | Opening Total: 0.00 | Net Balance Total: 0.00")
-        else:
-            st.warning(
-                f"Check totals: {len(df):,} GL accounts | Opening: {open_total:,.2f} | Net Balance: {net_total:,.2f}"
-            )
-
-    # Key balance metrics
+    # Quick reconciliation metrics
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Debit.Bal", f"{df['Debit.Bal'].sum():,.2f}")
-    m2.metric("Credit.Bal", f"{df['Credit.Bal'].sum():,.2f}")
-    m3.metric("Pro.Debit Bal", f"{df['Pro.Debit Bal'].sum():,.2f}")
-    m4.metric("Pro.Credit Bal", f"{df['Pro.Credit Bal'].sum():,.2f}")
+    m1.metric("GL Accounts", f"{len(df_view):,}")
+    m2.metric("Debit.Bal Sum", f"{df_view['Debit.Bal'].sum():,.2f}")
+    m3.metric("Credit.Bal Sum", f"{df_view['Credit.Bal'].sum():,.2f}")
+    m4.metric("Net Balance Sum", f"{df_view['Net Balance'].sum():,.2f}")
 
-    # On-screen search & preview table
-    tab_data, tab_info = st.tabs(["Trial Balance", "Report Info"])
-
-    with tab_data:
-        query = st.text_input("Filter by SAP GL or DESCRIPTION", placeholder="e.g. 1310101 or SUNDRY")
-        display_df = df
-        if query.strip():
-            q = query.strip()
-            mask = (
-                df["SAP GL"].str.contains(q, case=False, na=False)
-                | df["DESCRIPTION"].str.contains(q, case=False, na=False)
-            )
-            display_df = df[mask]
-
-        fmt_map = {col: "{:,.2f}" for col in HEADERS[2:]}
-        st.dataframe(
-            display_df.style.format(fmt_map),
-            use_container_width=True,
-            hide_index=True,
-            height=520,
-        )
-
-    with tab_info:
-        meta_df = pd.DataFrame(metadata, columns=["Field", "Value"])
-        st.dataframe(meta_df, use_container_width=True, hide_index=True)
+    st.subheader(f"Preview — {st.session_state['analytics_stage']}")
+    st.dataframe(df_view, use_container_width=True, hide_index=True)
+else:
+    st.info("Upload your SAP Trial Balance `.xls` file above to begin.")
